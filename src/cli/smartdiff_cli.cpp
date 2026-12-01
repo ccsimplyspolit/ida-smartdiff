@@ -28,11 +28,39 @@ void print_usage() {
     std::cout <<
         "SmartDiff Headless CLI (powered by IDA 9.x idalib)\n"
         "Usage:\n"
-        "  smartdiff_cli export <binary_or_i64> -o <out.sdiff>\n"
-        "  smartdiff_cli migrate <donor.sdiff|donor.i64> <new_binary_path> [-o <out_new.i64>] [--threshold <0.90>]\n"
+        "  smartdiff_cli export <binary_or_i64> [-o <out.sdiff>]\n"
+        "  smartdiff_cli migrate <donor.sdiff|donor.i64> <new_binary_path> [--threshold <0.90>]\n"
         "  smartdiff_cli diff <old.sdiff> <new.sdiff> [--json <report.json>]\n"
         "  smartdiff_cli search <db.sdiff> <query>\n"
         "  smartdiff_cli import-devirt <binary_or_i64> <devirt.json> [--ea 0xVA]\n";
+}
+
+bool parse_double_arg(const char* text, double* out) {
+    if (!text || !out) return false;
+    try {
+        std::size_t idx = 0;
+        const std::string s(text);
+        const double v = std::stod(s, &idx);
+        if (idx != s.size()) return false;
+        *out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_u64_arg(const char* text, std::uint64_t* out) {
+    if (!text || !out) return false;
+    try {
+        std::size_t idx = 0;
+        const std::string s(text);
+        const auto v = std::stoull(s, &idx, 0);
+        if (idx != s.size()) return false;
+        *out = static_cast<std::uint64_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool load_or_export_snapshot(const std::string& path, BinarySnapshot* out) {
@@ -79,6 +107,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "diff" && std::string(argv[2]).ends_with(".sdiff") &&
         argc >= 4 && std::string(argv[3]).ends_with(".sdiff")) {
+        std::string json_out_path;
+        for (int i = 4; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--json") json_out_path = argv[i + 1];
+        }
         BinarySnapshot old_s{}, new_s{};
         if (!load_or_export_snapshot(argv[2], &old_s) || !load_or_export_snapshot(argv[3], &new_s)) {
             std::cerr << "[smartdiff_cli] Failed loading .sdiff snapshots.\n";
@@ -86,6 +118,17 @@ int main(int argc, char** argv) {
         }
         CascadeMatcher matcher(SmartDiffConfig::load_or_default());
         const auto rep = matcher.run(old_s, new_s);
+        if (!json_out_path.empty()) {
+            std::ofstream ofs(json_out_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                std::cerr << "[smartdiff_cli] Cannot write JSON report: " << json_out_path << "\n";
+                return 1;
+            }
+            ofs << std::format(
+                "{{\"elapsed_ms\":{:.3f},\"auto_apply\":{},\"needs_review\":{},\"unmatched_old\":{},\"unmatched_new\":{}}}\n",
+                rep.elapsed_ms, rep.auto_apply.size(), rep.needs_review.size(),
+                rep.unmatched_old_ids.size(), rep.unmatched_new_ids.size());
+        }
         std::cout << std::format(
             "[smartdiff_cli] Diff completed in {:.2f} ms | Auto-Apply: {} | Review: {} | Unmatched Old: {}\n",
             rep.elapsed_ms, rep.auto_apply.size(), rep.needs_review.size(), rep.unmatched_old_ids.size());
@@ -132,7 +175,12 @@ int main(int argc, char** argv) {
 
         for (int i = 4; i + 1 < argc; ++i) {
             if (std::string(argv[i]) == "--threshold") {
-                cfg.auto_apply_threshold = std::stod(argv[i + 1]);
+                double th = 0.0;
+                if (!parse_double_arg(argv[i + 1], &th) || th < 0.0 || th > 1.0) {
+                    std::cerr << "[smartdiff_cli] Invalid --threshold value (expected 0.0..1.0): " << argv[i + 1] << "\n";
+                    return 1;
+                }
+                cfg.auto_apply_threshold = th;
             }
         }
 
@@ -176,7 +224,12 @@ int main(int argc, char** argv) {
         ea_t override_ea = BADADDR;
         for (int i = 4; i + 1 < argc; ++i) {
             if (std::string(argv[i]) == "--ea") {
-                override_ea = static_cast<ea_t>(std::stoull(argv[i + 1], nullptr, 0));
+                std::uint64_t ea_val = 0;
+                if (!parse_u64_arg(argv[i + 1], &ea_val)) {
+                    std::cerr << "[smartdiff_cli] Invalid --ea address: " << argv[i + 1] << "\n";
+                    return 1;
+                }
+                override_ea = static_cast<ea_t>(ea_val);
             }
         }
         if (open_database(target_db.c_str(), true) != 0) {

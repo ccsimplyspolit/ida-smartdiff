@@ -1,11 +1,13 @@
 #include "test_harness.hpp"
 
+#include <smartdiff/core/config.hpp>
 #include <smartdiff/core/fingerprint.hpp>
+#include <smartdiff/core/llm_advisor.hpp>
+#include <smartdiff/core/process_utils.hpp>
 #include <smartdiff/core/ptn_signature.hpp>
 #include <smartdiff/core/schema_scanner.hpp>
 #include <smartdiff/core/sdiff_store.hpp>
 #include <smartdiff/core/search_engine.hpp>
-#include <smartdiff/core/vmp_report.hpp>
 #include <smartdiff/core/vmp_report.hpp>
 
 #include <cstring>
@@ -260,4 +262,38 @@ SD_TEST(snapshot_v2_normalized_hash_roundtrip) {
     SD_ASSERT(loaded.schema_version >= 2);
     SD_ASSERT(loaded.functions.size() == 1);
     SD_ASSERT(loaded.functions[0].normalized_body_hash == 0xCAFEBABE12345678ULL);
+}
+
+SD_TEST(win32_arg_quoting_and_llm_verdict_and_config_roundtrip) {
+    // Win32 argument quoting handles spaces, embedded quotes, and trailing backslashes safely
+    SD_ASSERT(quote_win32_arg("simple.dll") == "simple.dll");
+    SD_ASSERT(quote_win32_arg(R"(C:\My Samples\foo bar.dll)") == R"("C:\My Samples\foo bar.dll")");
+    SD_ASSERT(quote_win32_arg(R"(C:\dir with space\)") == R"("C:\dir with space\\")");
+    SD_ASSERT(quote_win32_arg(R"(a"b)") == R"("a\"b")");
+
+    // LLM verdict parser rejects deceptive phrasing like "NOT the SAME"
+    LlmDiffVerdict v1{};
+    SD_ASSERT(!LlmAdvisor::parse_verdict_text("These functions are NOT the SAME.", &v1));
+    SD_ASSERT(!v1.is_same_function);
+
+    LlmDiffVerdict v2{};
+    SD_ASSERT(LlmAdvisor::parse_verdict_text("VERDICT: SAME\nCONFIDENCE: 0.95", &v2));
+    SD_ASSERT(v2.is_same_function && v2.confidence >= 0.85);
+
+    LlmDiffVerdict v3{};
+    SD_ASSERT(LlmAdvisor::parse_verdict_text("VERDICT: DIFFERENT\nCONFIDENCE: 0.90", &v3));
+    SD_ASSERT(!v3.is_same_function);
+
+    // Config JSON serialization round-trip preserves empty vmplift_exe_path & thresholds
+    SmartDiffConfig cfg{};
+    cfg.auto_apply_threshold = 0.88;
+    cfg.review_threshold = 0.65;
+    cfg.llm_enabled = true;
+    cfg.llm_model = "claude-sonnet-4-5";
+    const std::string json = cfg.to_json();
+    SmartDiffConfig parsed{};
+    SD_ASSERT(SmartDiffConfig::from_json(json, &parsed));
+    SD_ASSERT(parsed.vmplift_exe_path.empty());
+    SD_ASSERT(parsed.llm_enabled);
+    SD_ASSERT(parsed.llm_model == "claude-sonnet-4-5");
 }

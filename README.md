@@ -37,12 +37,12 @@ hcli plugin install smartdiff
 Or directly from a release archive:
 
 ```bash
-hcli plugin install https://github.com/ccsimplyspolit/ida-smartdiff/releases/latest/download/smartdiff-1.0.0-windows-x86_64.zip
+hcli plugin install https://github.com/ccsimplyspolit/ida-smartdiff/releases/latest/download/smartdiff-1.0.1-windows-x86_64.zip
 ```
 
 ### Manual Installation (Windows x64, IDA Pro 9.4–9.5+)
 
-1. Download `smartdiff-1.0.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/ccsimplyspolit/ida-smartdiff/releases).
+1. Download `smartdiff-1.0.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/ccsimplyspolit/ida-smartdiff/releases).
 2. Extract `smartdiff.dll`, `smartdiff_cli.exe`, and `ida-plugin.json` into your IDA user plugins directory:
    - `%APPDATA%\Hex-Rays\IDA Pro\plugins\SmartDiff\` (or `$IDAUSR/plugins/SmartDiff/`).
 3. Restart IDA Pro. You should see `[SmartDiff 1.0] Initialized` in the Output window.

@@ -1,6 +1,8 @@
 #include <smartdiff/core/llm_advisor.hpp>
 #include <smartdiff/core/ptn_signature.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <format>
 #include <sstream>
@@ -13,6 +15,16 @@
 namespace smartdiff {
 
 namespace {
+
+constexpr std::size_t kMaxLlmResponseBytes = 256U * 1024U;
+
+std::string to_upper_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
 
 std::string escape_json_str(std::string_view s) {
     std::string out;
@@ -78,6 +90,42 @@ std::string LlmAdvisor::build_diff_prompt(
         new_fn.pseudocode_text.empty() ? "<not decompiled>" : new_fn.pseudocode_text.substr(0, 4000));
 }
 
+bool LlmAdvisor::parse_verdict_text(std::string_view response_body, LlmDiffVerdict* out) {
+    if (!out || response_body.empty()) return false;
+    const std::string upper = to_upper_ascii(response_body);
+
+    const bool has_verdict_same =
+        upper.find("VERDICT: SAME") != std::string::npos ||
+        upper.find("VERDICT:** SAME") != std::string::npos ||
+        upper.find("VERDICT: **SAME") != std::string::npos ||
+        upper.find("VERDICT**: SAME") != std::string::npos ||
+        upper.find("\"VERDICT\":\"SAME\"") != std::string::npos ||
+        upper.find("\"VERDICT\": \"SAME\"") != std::string::npos;
+    const bool has_verdict_diff =
+        upper.find("VERDICT: DIFFERENT") != std::string::npos ||
+        upper.find("VERDICT:** DIFFERENT") != std::string::npos ||
+        upper.find("VERDICT: **DIFFERENT") != std::string::npos ||
+        upper.find("VERDICT**: DIFFERENT") != std::string::npos ||
+        upper.find("\"VERDICT\":\"DIFFERENT\"") != std::string::npos ||
+        upper.find("\"VERDICT\": \"DIFFERENT\"") != std::string::npos;
+
+    out->summary = std::string(response_body);
+    if (has_verdict_diff) {
+        out->is_same_function = false;
+        out->confidence = 0.25;
+        return true;
+    }
+    if (has_verdict_same) {
+        out->is_same_function = true;
+        out->confidence = 0.90;
+        return true;
+    }
+    // Reject ambiguous responses rather than falsely matching phrases like "NOT the SAME"
+    out->is_same_function = false;
+    out->confidence = 0.0;
+    return false;
+}
+
 LlmDiffVerdict LlmAdvisor::query_endpoint(
     const SmartDiffConfig& config,
     const FunctionRecord& old_fn,
@@ -106,6 +154,13 @@ LlmDiffVerdict LlmAdvisor::query_endpoint(
         return res;
     }
 
+    const std::wstring host_w(host);
+    const bool is_loopback = (host_w == L"localhost" || host_w == L"127.0.0.1" || host_w == L"::1");
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS && !(uc.nScheme == INTERNET_SCHEME_HTTP && is_loopback)) {
+        res.error_message = "Refusing insecure non-HTTPS remote LLM endpoint (HTTPS required for non-localhost URLs).";
+        return res;
+    }
+
     const std::string prompt = build_diff_prompt(old_fn, new_fn, candidate_match);
     const std::string body = std::format(
         "{{\"model\":\"{}\",\"temperature\":0.1,\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
@@ -118,6 +173,9 @@ LlmDiffVerdict LlmAdvisor::query_endpoint(
         res.error_message = "WinHttpOpen failed.";
         return res;
     }
+    // Bound network latency so synchronous review queries cannot freeze the IDA UI indefinitely.
+    WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 15000);
+
     HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
     const DWORD req_flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET hReq = hConnect
@@ -144,24 +202,41 @@ LlmDiffVerdict LlmAdvisor::query_endpoint(
 
     std::string response_body;
     if (sent && WinHttpReceiveResponse(hReq, nullptr)) {
+        DWORD status_code = 0;
+        DWORD status_sz = sizeof(status_code);
+        const bool got_status = WinHttpQueryHeaders(
+            hReq,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status_code,
+            &status_sz,
+            WINHTTP_NO_HEADER_INDEX) != FALSE;
+
         DWORD avail = 0;
-        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
-            std::string chunk(avail, '\0');
+        while (response_body.size() < kMaxLlmResponseBytes &&
+               WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+            const DWORD to_read = static_cast<DWORD>(
+                std::min<std::size_t>(avail, kMaxLlmResponseBytes - response_body.size()));
+            std::string chunk(to_read, '\0');
             DWORD read_bytes = 0;
-            if (WinHttpReadData(hReq, chunk.data(), avail, &read_bytes)) {
+            if (WinHttpReadData(hReq, chunk.data(), to_read, &read_bytes) && read_bytes > 0) {
                 chunk.resize(read_bytes);
                 response_body += chunk;
             } else {
                 break;
             }
         }
-        res.ok = !response_body.empty();
-        res.summary = response_body;
-        res.is_same_function = response_body.find("SAME") != std::string::npos &&
-                               response_body.find("DIFFERENT") == std::string::npos;
-        res.confidence = res.is_same_function ? 0.92 : 0.40;
+
+        if (!got_status || status_code < 200 || status_code >= 300) {
+            res.error_message = std::format("LLM endpoint returned HTTP {}.", status_code);
+        } else if (response_body.empty()) {
+            res.error_message = "LLM endpoint returned an empty response body.";
+        } else {
+            res.ok = true;
+            (void)parse_verdict_text(response_body, &res);
+        }
     } else {
-        res.error_message = "HTTP request to LLM endpoint failed.";
+        res.error_message = "HTTP request to LLM endpoint failed or timed out.";
     }
 
     WinHttpCloseHandle(hReq);

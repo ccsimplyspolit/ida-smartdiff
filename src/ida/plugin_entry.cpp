@@ -72,7 +72,7 @@ public:
         hook_event_listener(HT_UI, this);
         hook_event_listener(HT_IDB, this);
         register_ui_actions();
-        msg("[SmartDiff 1.0] Initialized (IDA 9.3-9.5 C++23 Engine | Auto>=%.0f%%, Review>=%.0f%% | MicroDeobf=%s)\n",
+        msg("[SmartDiff 1.0.1] Initialized (IDA 9.3-9.5 C++23 Engine | Auto>=%.0f%%, Review>=%.0f%% | MicroDeobf=%s)\n",
             state.config.auto_apply_threshold * 100.0,
             state.config.review_threshold * 100.0,
             hr_hooked ? (state.config.enable_microcode_deobf ? "ON" : "OFF") : "deferred");

@@ -168,11 +168,13 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
             (void)exec_sql(db_, "ROLLBACK;");
             return false;
         }
+        bool meta_ok = true;
         auto put_meta = [&](const char* k, const std::string& v) {
+            if (!meta_ok) return;
             sqlite3_reset(st);
             sqlite3_bind_text(st, 1, k, -1, SQLITE_STATIC);
             sqlite3_bind_text(st, 2, v.c_str(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
-            sqlite3_step(st);
+            if (sqlite3_step(st) != SQLITE_DONE) meta_ok = false;
         };
         put_meta("module_name", snap.module_name);
         put_meta("md5_hex", snap.pe_digest.md5_hex);
@@ -182,6 +184,10 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
         put_meta("size_of_image", std::to_string(snap.pe_digest.size_of_image));
         put_meta("file_size", std::to_string(snap.pe_digest.file_size));
         sqlite3_finalize(st);
+        if (!meta_ok) {
+            (void)exec_sql(db_, "ROLLBACK;");
+            return false;
+        }
     }
 
     // 2. Binary blob for <30ms reload
@@ -206,17 +212,20 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
         sqlite3_stmt* st_sum = nullptr;
         sqlite3_stmt* st_fts = nullptr;
         sqlite3_stmt* st_fx  = nullptr;
-        sqlite3_prepare_v2(db_,
-            "INSERT INTO functions_summary(func_id, rva, size_bytes, name, demangled, idioms, ptn_summary)"
-            " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);", -1, &st_sum, nullptr);
-        sqlite3_prepare_v2(db_,
-            "INSERT INTO fts_functions(func_id, name, demangled, idioms, strings, imports, comments, pseudocode_tokens)"
-            " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);", -1, &st_fts, nullptr);
-        sqlite3_prepare_v2(db_,
-            "INSERT INTO field_xrefs(byte_offset, access_size, is_write, is_vcall, func_id)"
-            " VALUES(?1, ?2, ?3, ?4, ?5);", -1, &st_fx, nullptr);
+        const bool prep_ok =
+            sqlite3_prepare_v2(db_,
+                "INSERT INTO functions_summary(func_id, rva, size_bytes, name, demangled, idioms, ptn_summary)"
+                " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);", -1, &st_sum, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(db_,
+                "INSERT INTO fts_functions(func_id, name, demangled, idioms, strings, imports, comments, pseudocode_tokens)"
+                " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);", -1, &st_fts, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(db_,
+                "INSERT INTO field_xrefs(byte_offset, access_size, is_write, is_vcall, func_id)"
+                " VALUES(?1, ?2, ?3, ?4, ?5);", -1, &st_fx, nullptr) == SQLITE_OK;
 
+        bool step_ok = prep_ok;
         for (const auto& fn : snap.functions) {
+            if (!step_ok) break;
             const std::string idioms_str  = join_spaces(fn.idiom_tags);
             const std::string strings_str = join_spaces(fn.string_refs);
             const std::string imports_str = join_spaces(fn.import_calls);
@@ -232,7 +241,7 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
             sqlite3_bind_text(st_sum,  5, fn.demangled_name.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st_sum,  6, idioms_str.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st_sum,  7, ptn_str.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(st_sum);
+            if (sqlite3_step(st_sum) != SQLITE_DONE) { step_ok = false; break; }
 
             sqlite3_reset(st_fts);
             sqlite3_bind_int64(st_fts, 1, fn.id);
@@ -243,7 +252,7 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
             sqlite3_bind_text(st_fts,  6, imports_str.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st_fts,  7, cmts_str.c_str(), -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st_fts,  8, fts_pseudo.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(st_fts);
+            if (sqlite3_step(st_fts) != SQLITE_DONE) { step_ok = false; break; }
 
             for (const auto& fa : fn.field_accesses) {
                 sqlite3_reset(st_fx);
@@ -252,26 +261,33 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
                 sqlite3_bind_int(st_fx,   3, fa.is_write ? 1 : 0);
                 sqlite3_bind_int(st_fx,   4, fa.is_vcall ? 1 : 0);
                 sqlite3_bind_int64(st_fx, 5, fn.id);
-                sqlite3_step(st_fx);
+                if (sqlite3_step(st_fx) != SQLITE_DONE) { step_ok = false; break; }
             }
         }
-        sqlite3_finalize(st_sum);
-        sqlite3_finalize(st_fts);
-        sqlite3_finalize(st_fx);
+        if (st_sum) sqlite3_finalize(st_sum);
+        if (st_fts) sqlite3_finalize(st_fts);
+        if (st_fx)  sqlite3_finalize(st_fx);
+        if (!step_ok) {
+            (void)exec_sql(db_, "ROLLBACK;");
+            return false;
+        }
     }
 
     // 4. Schemas & Schema Fields
     {
         sqlite3_stmt* st_sc = nullptr;
         sqlite3_stmt* st_sf = nullptr;
-        sqlite3_prepare_v2(db_,
-            "INSERT INTO schemas(kind, module_scope, class_name, base_classes, vtable_rva, size_bytes, c_struct)"
-            " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);", -1, &st_sc, nullptr);
-        sqlite3_prepare_v2(db_,
-            "INSERT INTO schema_fields(class_name, field_name, type_name, byte_offset, byte_size)"
-            " VALUES(?1, ?2, ?3, ?4, ?5);", -1, &st_sf, nullptr);
+        const bool prep_ok =
+            sqlite3_prepare_v2(db_,
+                "INSERT INTO schemas(kind, module_scope, class_name, base_classes, vtable_rva, size_bytes, c_struct)"
+                " VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);", -1, &st_sc, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(db_,
+                "INSERT INTO schema_fields(class_name, field_name, type_name, byte_offset, byte_size)"
+                " VALUES(?1, ?2, ?3, ?4, ?5);", -1, &st_sf, nullptr) == SQLITE_OK;
 
+        bool step_ok = prep_ok;
         for (const auto& sc : snap.schemas) {
+            if (!step_ok) break;
             const std::string bases_str = join_spaces(sc.base_classes);
             const std::string c_decl    = sc.render_c_struct();
 
@@ -283,7 +299,7 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
             sqlite3_bind_int64(st_sc, 5, static_cast<sqlite3_int64>(sc.vtable_rva));
             sqlite3_bind_int64(st_sc, 6, sc.size_bytes);
             sqlite3_bind_text(st_sc,  7, c_decl.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(st_sc);
+            if (sqlite3_step(st_sc) != SQLITE_DONE) { step_ok = false; break; }
 
             for (const auto& f : sc.fields) {
                 sqlite3_reset(st_sf);
@@ -292,11 +308,15 @@ bool SdiffStore::save_snapshot(const BinarySnapshot& snap) {
                 sqlite3_bind_text(st_sf,  3, f.type_name.c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int64(st_sf, 4, f.byte_offset);
                 sqlite3_bind_int64(st_sf, 5, f.byte_size);
-                sqlite3_step(st_sf);
+                if (sqlite3_step(st_sf) != SQLITE_DONE) { step_ok = false; break; }
             }
         }
-        sqlite3_finalize(st_sc);
-        sqlite3_finalize(st_sf);
+        if (st_sc) sqlite3_finalize(st_sc);
+        if (st_sf) sqlite3_finalize(st_sf);
+        if (!step_ok) {
+            (void)exec_sql(db_, "ROLLBACK;");
+            return false;
+        }
     }
 
     return exec_sql(db_, "COMMIT;");

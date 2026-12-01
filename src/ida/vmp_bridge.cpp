@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <smartdiff/core/process_utils.hpp>
 #include <smartdiff/ida/vmp_bridge.hpp>
 #include <smartdiff/ida/hexrays_abi.hpp>
 
@@ -338,15 +339,18 @@ bool VmpBridge::lift_current_function(const SmartDiffConfig& config) {
 
 #ifdef _WIN32
     const std::string cmd = std::format(
-        "\"{}\" devirt \"{}\" --vmenter 0x{:X} --max-handlers 128 --out-dir \"{}\"",
-        config.vmplift_exe_path, input_buf, static_cast<unsigned long long>(vmenter_ea), out_dir.string());
+        "{} devirt {} --vmenter 0x{:X} --max-handlers 128 --out-dir {}",
+        quote_win32_arg(config.vmplift_exe_path),
+        quote_win32_arg(input_buf),
+        static_cast<unsigned long long>(vmenter_ea),
+        quote_win32_arg(out_dir.string()));
     std::vector<char> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back('\0');
 
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+    if (!CreateProcessA(config.vmplift_exe_path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         warning("SmartDiff: Failed launching vmp-lift.exe (error=%lu).", GetLastError());
         return false;

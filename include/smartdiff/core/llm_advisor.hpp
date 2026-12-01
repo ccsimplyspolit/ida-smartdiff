@@ -29,6 +29,11 @@ public:
         const FunctionRecord& old_fn,
         const FunctionRecord& new_fn,
         const FunctionMatch& candidate_match);
+
+    // Parse an LLM response payload into a structured verdict without false positives
+    [[nodiscard]] static bool parse_verdict_text(
+        std::string_view response_body,
+        LlmDiffVerdict* out);
 };
 
 } // namespace smartdiff

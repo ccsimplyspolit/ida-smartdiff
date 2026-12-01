@@ -2,6 +2,7 @@
 
 #include <smartdiff/core/cascade_matcher.hpp>
 #include <smartdiff/core/fingerprint.hpp>
+#include <smartdiff/core/process_utils.hpp>
 #include <smartdiff/ida/migrator.hpp>
 #include <smartdiff/ida/snapshot_collector.hpp>
 #include <smartdiff/ida/ui_panels.hpp>
@@ -140,21 +141,31 @@ bool UpdateInterceptor::export_unopened_idb_via_cli(
     std::string_view out_sdiff_path) {
 #ifdef _WIN32
     const std::string cli = find_sibling_cli_executable();
-    std::string cmd = std::format("\"{}\" export \"{}\" -o \"{}\"", cli, old_i64_path, out_sdiff_path);
+    std::string cmd = std::format("{} export {} -o {}",
+                                  quote_win32_arg(cli),
+                                  quote_win32_arg(old_i64_path),
+                                  quote_win32_arg(out_sdiff_path));
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+    const char* app_name = std::filesystem::exists(cli) ? cli.c_str() : nullptr;
 
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+    if (!CreateProcessA(app_name, cmd_buf.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 120'000);
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 120'000);
     DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return exit_code == 0 && std::filesystem::exists(std::string(out_sdiff_path));
+    return wait_rc == WAIT_OBJECT_0 && exit_code == 0 && std::filesystem::exists(std::string(out_sdiff_path));
 #else
     (void)old_i64_path;
     (void)out_sdiff_path;
@@ -234,11 +245,13 @@ bool UpdateInterceptor::handle_smart_open_dialog() {
 #ifdef _WIN32
     char ida_exe[MAX_PATH] = {};
     if (GetModuleFileNameA(nullptr, ida_exe, MAX_PATH) > 0) {
-        std::string cmd = std::format("\"{}\" \"{}\"", ida_exe, target_dll);
+        std::string cmd = std::format("{} {}", quote_win32_arg(ida_exe), quote_win32_arg(target_dll));
+        std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+        cmd_buf.push_back('\0');
         STARTUPINFOA si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        if (CreateProcessA(ida_exe, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             return true;
@@ -314,23 +327,32 @@ void UpdateInterceptor::on_database_inited(bool is_new_database) {
         msg("[SmartDiff] Saved backup of old database -> %s\n", bak.string().c_str());
 
 #ifdef _WIN32
-        // Spawn background script that waits for this IDA instance to exit, removes old .i64, and opens fresh DLL!
+        // Spawn background helper that waits for this IDA instance to exit, removes old .i64,
+        // and opens fresh binary. Paths are passed via environment variables (never interpolated
+        // into shell code) so filenames containing quotes, `$`, backticks, or `;` cannot inject commands.
         char ida_exe[MAX_PATH] = {};
-        GetModuleFileNameA(nullptr, ida_exe, MAX_PATH);
-        const DWORD pid = GetCurrentProcessId();
-        std::string ps_cmd = std::format(
-            "powershell -NoProfile -WindowStyle Hidden -Command \""
-            "Wait-Process -Id {} -ErrorAction SilentlyContinue; "
-            "Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; "
-            "Start-Process -FilePath '{}' -ArgumentList '\\\"{}\\\"'\"" ,
-            pid, cur_idb, ida_exe, bin_path);
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessA(nullptr, ps_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            qexit(0);
+        if (GetModuleFileNameA(nullptr, ida_exe, MAX_PATH) > 0) {
+            const std::string pid_str = std::to_string(GetCurrentProcessId());
+            SetEnvironmentVariableA("SMARTDIFF_WAIT_PID", pid_str.c_str());
+            SetEnvironmentVariableA("SMARTDIFF_CUR_IDB",  cur_idb.c_str());
+            SetEnvironmentVariableA("SMARTDIFF_IDA_EXE",  ida_exe);
+            SetEnvironmentVariableA("SMARTDIFF_BIN_PATH", bin_path.c_str());
+
+            static constexpr const char kStaticPsCmd[] =
+                "powershell.exe -NoProfile -WindowStyle Hidden -Command "
+                "\"Wait-Process -Id ([int]$env:SMARTDIFF_WAIT_PID) -ErrorAction SilentlyContinue; "
+                "Remove-Item -LiteralPath $env:SMARTDIFF_CUR_IDB -Force -ErrorAction SilentlyContinue; "
+                "Start-Process -FilePath $env:SMARTDIFF_IDA_EXE -ArgumentList @($env:SMARTDIFF_BIN_PATH)\"";
+            std::vector<char> ps_buf(kStaticPsCmd, kStaticPsCmd + sizeof(kStaticPsCmd));
+
+            STARTUPINFOA si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessA(nullptr, ps_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                qexit(0);
+            }
         }
 #endif
     }

@@ -27,6 +27,7 @@ namespace smartdiff::ida_glue {
 namespace {
 
 bool ensure_hr_for_lvars() {
+    if (get_hexdsp() != nullptr) return true;
     char kver[32] = {};
     const ssize_t klen = get_kernel_version(kver, sizeof(kver));
     const auto parsed = klen > 0 ? hexrays_abi::parse_kernel_version(kver) : std::nullopt;
@@ -164,7 +165,7 @@ MigrationSummary Migrator::apply_matches(
             if (m.delta_size == 0) {
                 for (const auto& lc : ofn->line_comments) {
                     const ea_t cea = target_ea + lc.func_offset;
-                    if (cea < pfn->end_ea && set_cmt(cea, lc.text.c_str(), lc.repeatable)) {
+                    if (cea >= target_ea && cea < pfn->end_ea && set_cmt(cea, lc.text.c_str(), lc.repeatable)) {
                         ++sum.comments_applied;
                     }
                 }

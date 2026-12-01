@@ -149,7 +149,7 @@ std::vector<SearchHit> SearchEngine::query(
     if (q.starts_with("layout:")) {
         std::string_view list = std::string_view(q).substr(7);
         std::vector<std::uint32_t> offs;
-        while (!list.empty()) {
+        while (!list.empty() && offs.size() < 64) {
             const auto comma = list.find(',');
             const auto part = comma == std::string_view::npos ? list : list.substr(0, comma);
             std::uint32_t val = 0;
@@ -164,12 +164,16 @@ std::vector<SearchHit> SearchEngine::query(
                 << "WHERE fx.byte_offset IN (";
             for (std::size_t i = 0; i < offs.size(); ++i) {
                 if (i > 0) sql << ",";
-                sql << offs[i];
+                sql << "?" << (i + 1);
             }
-            sql << ") GROUP BY fx.func_id ORDER BY cnt DESC LIMIT " << limit << ";";
+            sql << ") GROUP BY fx.func_id ORDER BY cnt DESC LIMIT ?" << (offs.size() + 1) << ";";
 
             sqlite3_stmt* st = nullptr;
             if (sqlite3_prepare_v2(db, sql.str().c_str(), -1, &st, nullptr) == SQLITE_OK) {
+                for (std::size_t i = 0; i < offs.size(); ++i) {
+                    sqlite3_bind_int64(st, static_cast<int>(i + 1), offs[i]);
+                }
+                sqlite3_bind_int64(st, static_cast<int>(offs.size() + 1), static_cast<sqlite3_int64>(limit));
                 while (sqlite3_step(st) == SQLITE_ROW) {
                     const auto fid = static_cast<std::uint32_t>(sqlite3_column_int64(st, 0));
                     const int cnt  = sqlite3_column_int(st, 1);
