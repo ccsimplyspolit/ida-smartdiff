@@ -1,0 +1,56 @@
+﻿{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 27,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "host-tests",
+      "displayName": "Host C++23 Core & Unit Tests (No IDA SDK required)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/host-tests",
+      "cacheVariables": {
+        "SMARTDIFF_BUILD_TESTS": "ON",
+        "SMARTDIFF_BUILD_IDA": "OFF"
+      }
+    },
+    {
+      "name": "ida95-win64",
+      "displayName": "IDA Professional 9.5 Native Plugin & idalib CLI (Windows x64)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/ida95-win64",
+      "cacheVariables": {
+        "SMARTDIFF_BUILD_TESTS": "ON",
+        "SMARTDIFF_BUILD_IDA": "ON",
+        "SMARTDIFF_IDASDK_TAG": "v9.5.0-release",
+        "IDAX_VALIDATE_SDK95": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "host-tests",
+      "configurePreset": "host-tests",
+      "configuration": "Release"
+    },
+    {
+      "name": "ida95-win64",
+      "configurePreset": "ida95-win64",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "host-tests",
+      "configurePreset": "host-tests",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

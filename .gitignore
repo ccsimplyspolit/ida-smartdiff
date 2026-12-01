@@ -1,0 +1,12 @@
+build/
+dist/
+*.sdiff
+*.i64
+*.idb
+*.bak
+*.pdb
+*.user
+.vs/
+CMakeUserPresets.json
+smartdiff_config.json
+Directory.Build.props
